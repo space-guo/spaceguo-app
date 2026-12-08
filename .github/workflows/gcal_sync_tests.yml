@@ -1,0 +1,33 @@
+name: Calendar sync offline tests
+
+on:
+  push:
+    paths:
+      - 'scripts/sync_gcal.py'
+      - 'scripts/run_gcal_locked.py'
+      - 'tests/test_gcal_sync.py'
+      - '.github/workflows/gcal_sync_tests.yml'
+  pull_request:
+    paths:
+      - 'scripts/sync_gcal.py'
+      - 'scripts/run_gcal_locked.py'
+      - 'tests/test_gcal_sync.py'
+      - '.github/workflows/gcal_sync_tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile scripts/sync_gcal.py scripts/run_gcal_locked.py
+      - run: python -m unittest discover -s tests -p test_gcal_sync.py
