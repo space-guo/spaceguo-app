@@ -2,24 +2,44 @@ name: Google Calendar Sync
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '3-53/10 * * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview changes without writing to Calendar or Firestore'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guo-google-calendar-sync
+  cancel-in-progress: false
 
 jobs:
   sync:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      TZ: Asia/Seoul
+      PYTHONUNBUFFERED: '1'
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-
       - name: Install deps
-        run: pip install firebase-admin google-api-python-client google-auth
-
+        run: python -m pip install firebase-admin google-api-python-client google-auth tzdata
       - name: Sync events
         env:
           FIREBASE_SA_JSON: ${{ secrets.FIREBASE_SA_JSON }}
           GCAL_ID: space.guo24@gmail.com
+          GCAL_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          GCAL_ALLOW_DELETE: 'false'
         run: python scripts/sync_gcal.py
+      - name: Report status
+        if: always()
+        run: echo "Sync result - ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
