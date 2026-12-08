@@ -3,7 +3,8 @@
 공간구오 앱 일정(myEvents) → 구글 캘린더 단방향 동기화
 알림: 전날 20:00 / 당일 07:00 / 시작 1시간 전
 """
-import os, json, re, datetime
+import os, json, re, datetime, hashlib
+from zoneinfo import ZoneInfo
 import firebase_admin
 from firebase_admin import credentials, firestore
 from google.oauth2 import service_account
@@ -94,13 +95,30 @@ def build_body(ev):
     return body
 
 
+def comparable(body):
+    def date_value(key):
+        value = body.get(key, {})
+        if 'date' in value:
+            return value['date']
+        dt = datetime.datetime.fromisoformat(value['dateTime'].replace('Z', '+00:00'))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ZoneInfo(TZ))
+        return dt.astimezone(ZoneInfo(TZ)).isoformat()
+    rem = body.get('reminders', {})
+    return (body.get('summary', ''), body.get('description', ''),
+            date_value('start'), date_value('end'), rem.get('useDefault', False),
+            sorted((r['method'], r['minutes']) for r in rem.get('overrides', [])))
+
+
 def main():
-    today = datetime.date.today()
+    today = datetime.datetime.now(ZoneInfo(TZ)).date()
     lo = today - datetime.timedelta(days=PAST_DAYS)
     hi = today + datetime.timedelta(days=FUTURE_DAYS)
 
     events = []
+    all_ids = set()
     for doc in db.collection('myEvents').stream():
+        all_ids.add(doc.id)
         v = doc.to_dict() or {}
         v['id'] = doc.id
         d = p_date(v.get('date'))
@@ -113,49 +131,76 @@ def main():
         r = svc.events().list(calendarId=CAL_ID,
                               privateExtendedProperty='source=' + TAG,
                               maxResults=250, pageToken=token,
-                              showDeleted=False).execute()
+                              showDeleted=False).execute(num_retries=3)
         for it in r.get('items', []):
             aid = it.get('extendedProperties', {}).get('private', {}).get('appId')
             if aid:
+                if aid in existing:
+                    raise RuntimeError('Duplicate calendar mapping')
                 existing[aid] = it
         token = r.get('nextPageToken')
         if not token:
             break
     print('구글 기존 %d건' % len(existing))
 
-    created = updated = deleted = skipped = 0
+    created = updated = deleted = skipped = errors = unchanged = 0
+    dry_run = os.environ.get('GCAL_DRY_RUN') == 'true'
     seen = set()
 
     for ev in events:
         body = build_body(ev)
         if not body:
             skipped += 1
+            errors += 1
             continue
         seen.add(ev['id'])
         cur = existing.get(ev['id'])
         try:
             if cur:
-                svc.events().update(calendarId=CAL_ID, eventId=cur['id'],
-                                    body=body).execute()
+                if comparable(cur) == comparable(body):
+                    unchanged += 1
+                    continue
+                if not dry_run:
+                    svc.events().patch(calendarId=CAL_ID, eventId=cur['id'],
+                                       body=body).execute(num_retries=3)
                 updated += 1
             else:
-                svc.events().insert(calendarId=CAL_ID, body=body).execute()
+                body['id'] = hashlib.sha256((TAG + ':' + ev['id']).encode()).hexdigest()
+                if not dry_run:
+                    svc.events().insert(calendarId=CAL_ID, body=body).execute()
                 created += 1
         except Exception as e:
-            print('  경고 %s: %s' % (ev.get('title'), e))
+            print('SYNC_ERROR:', type(e).__name__)
             skipped += 1
+            errors += 1
 
-    for aid, it in existing.items():
-        if aid in seen:
-            continue
-        try:
-            svc.events().delete(calendarId=CAL_ID, eventId=it['id']).execute()
-            deleted += 1
-        except Exception as e:
-            print('  삭제 실패 %s: %s' % (aid, e))
+    candidates = [it for aid, it in existing.items() if aid not in all_ids]
+    # Preserve history and protect against accidental bulk deletion.
+    if os.environ.get('GCAL_ALLOW_DELETE') == 'true' and not errors:
+        if not all_ids or len(candidates) > 5:
+            if candidates:
+                raise RuntimeError('Deletion safety limit')
+        else:
+            for it in candidates:
+                try:
+                    if not dry_run:
+                        svc.events().delete(calendarId=CAL_ID, eventId=it['id']).execute(num_retries=3)
+                    deleted += 1
+                except Exception as e:
+                    print('DELETE_ERROR:', type(e).__name__)
+                    errors += 1
 
-    print('완료: 생성 %d / 수정 %d / 삭제 %d / 건너뜀 %d'
-          % (created, updated, deleted, skipped))
+    print(json.dumps(dict(created=created, updated=updated, deleted=deleted,
+                          skipped=skipped, unchanged=unchanged, errors=errors,
+                          pending_delete=len(candidates)-deleted, dry_run=dry_run)))
+    if errors:
+        raise RuntimeError('Calendar sync incomplete')
+    if not dry_run:
+        db.collection('_system').document('gcal_sync').set({
+            'last_success_at': firestore.SERVER_TIMESTAMP,
+            'created': created, 'updated': updated, 'unchanged': unchanged,
+            'deleted': deleted, 'pending_delete': len(candidates)-deleted
+        }, merge=True)
 
 
 if __name__ == '__main__':
