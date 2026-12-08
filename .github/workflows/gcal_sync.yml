@@ -31,6 +31,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
+      - name: Offline safety tests
+        run: python -m unittest discover -s tests -p test_gcal_sync.py
       - name: Install deps
         run: python -m pip install firebase-admin google-api-python-client google-auth tzdata
       - name: Sync events
@@ -39,7 +41,7 @@ jobs:
           GCAL_ID: space.guo24@gmail.com
           GCAL_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           GCAL_ALLOW_DELETE: 'false'
-        run: python scripts/sync_gcal.py
+        run: python scripts/run_gcal_locked.py
       - name: Report status
         if: always()
         run: echo "Sync result - ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
